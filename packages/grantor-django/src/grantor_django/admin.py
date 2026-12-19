@@ -130,8 +130,8 @@ def user_for_claims(claims: dict[str, Any]) -> Any:
             _refuse(claims, required_role)
         user = _new_admin_user(claims, sub, username_field)
 
-    if claims.get("email") and not _email_is_identity(username_field):
-        user.email = claims["email"]
+    if _proved_email(claims) and not _email_is_identity(username_field):
+        user.email = _proved_email(claims)
     user.is_active = True
     user.is_staff = holds_it
     user.is_superuser = holds_it
@@ -207,6 +207,15 @@ def _email_is_identity(username_field: str) -> bool:
         return False
 
 
+def _proved_email(claims: dict[str, Any]) -> str:
+    """The address, only when the issuer says it was proved (AUTH-595). The
+    role decides who gets in; it proves nothing about the address, and an
+    unproved one written as a username squats its real owner's account."""
+    if claims.get("email_verified") is not True:
+        return ""
+    return claims.get("email") or ""
+
+
 def _new_admin_user(claims: dict[str, Any], sub: str, username_field: str) -> Any:
     """A row for somebody with the role whom nothing here knows yet.
 
@@ -222,7 +231,7 @@ def _new_admin_user(claims: dict[str, Any], sub: str, username_field: str) -> An
     """
     User = get_user_model()
     resolvable, on_user = _subject_on_this_model()
-    email = claims.get("email") or ""
+    email = _proved_email(claims)
     username = (email or sub) if resolvable and on_user else sub
     if User._default_manager.filter(**{username_field: username}).exists():
         logger.warning(

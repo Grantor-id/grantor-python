@@ -249,9 +249,9 @@ def fetch_jwks(
 ) -> Mapping[str, Any]:
     try:
         if client is not None:
-            response = client.get(jwks_uri, timeout=timeout)
+            response = client.get(jwks_uri, timeout=timeout, follow_redirects=False)
         else:
-            with httpx.Client(timeout=timeout, follow_redirects=True) as owned:
+            with httpx.Client(timeout=timeout, follow_redirects=False) as owned:
                 response = owned.get(jwks_uri)
     except httpx.HTTPError as exc:
         raise DiscoveryError(f"JWKS request failed: {type(exc).__name__}") from exc
@@ -271,9 +271,9 @@ async def async_fetch_jwks(
 ) -> Mapping[str, Any]:
     try:
         if client is not None:
-            response = await client.get(jwks_uri, timeout=timeout)
+            response = await client.get(jwks_uri, timeout=timeout, follow_redirects=False)
         else:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as owned:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as owned:
                 response = await owned.get(jwks_uri)
     except httpx.HTTPError as exc:
         raise DiscoveryError(f"JWKS request failed: {type(exc).__name__}") from exc

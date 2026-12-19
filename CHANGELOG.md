@@ -6,6 +6,52 @@ after a release is a list of commits.
 Both packages move in lockstep through `0.x` and share one entry per
 release; they decouple at `1.0.0`.
 
+## 0.1.8 · unreleased
+
+### Changed (breaking)
+
+- **`GRANTOR_CREATE_UNKNOWN_USERS` provisions only a proved address.** A
+  person this project has never seen, presenting an `email`, gets an
+  account only when the token says `email_verified` is `True` (the
+  boolean, not a truthy string), the same rule the verified-email
+  bootstrap already applied. A token with no `email` at all (an access
+  token without the email scope, through the DRF resolver) still
+  provisions an account named by its `sub`, with no address.
+  Before, the account was created with whatever `email` the token
+  carried, and everything that later trusts an account's email (the
+  bootstrap, the project's own lookups) trusted an address nobody showed
+  they hold. A sign-in without it now ends at
+  `grantor_error=account_not_found`, as for provisioning turned off. A
+  project that provisioned people whose address was never proved must
+  ask the issuer to verify it first (AUTH-595, logic-races#11). The same
+  sign-in path serves the DRF resolver, so the rule holds there too.
+- **The admin writes only a proved address.** `grantor-django[admin]`
+  names a new admin account by its email only when that address is
+  proved, and otherwise by its `sub`; an existing admin's `email` is
+  updated from the token only when proved. The role decides who gets in;
+  it proves nothing about the address, and an unproved one written as a
+  username would squat the account its real owner gets later.
+
+### Fixed
+
+- **Discovery and the key fetch followed redirects.** Every call this
+  library makes now refuses a redirect per request, whatever client it
+  goes through: discovery, the JWKS, and the token, userinfo and
+  revocation calls, including through a client the project supplied
+  (`http=`, `GRANTOR_HTTP_CLIENT_FACTORY`) that follows redirects for
+  everything else. A redirect is an answer that is not 200. Before, only
+  the clients the library built itself refused, and a supplied client
+  could carry a refresh's client secret to another host on a 307. A redirect could move the key fetch, and with it which
+  keys this library trusts, to another host (AUTH-595, infra-ssrf#10).
+- **The endpoints a server calls were taken from the document wherever
+  they pointed.** `token_endpoint`, `jwks_uri`, `userinfo_endpoint` and
+  `revocation_endpoint` must now share the configured issuer's origin
+  (scheme, host and port), or discovery raises `DiscoveryError` naming
+  the endpoint. The token exchange carries the client secret; it now goes
+  only to the issuer it was configured for. The browser-facing
+  endpoints are not bound (AUTH-595, infra-ssrf#10).
+- `grantor-django` requires `grantor>=0.1.8`.
+
 ## 0.1.7 · 2026-10-06
 
 ### Changed

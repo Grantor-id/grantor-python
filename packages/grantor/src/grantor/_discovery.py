@@ -18,6 +18,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -138,6 +139,28 @@ class DiscoveryDocument:
         return safe or _DEFAULT_ALGORITHMS
 
 
+# Endpoints this library's server side calls (AUTH-595, infra-ssrf#10). The
+# token exchange carries the client secret and the JWKS decides which keys
+# are trusted, so each must live on the configured issuer's own origin. The
+# browser-facing endpoints (authorization, end session) are not bound here:
+# a browser is sent there, and nothing secret travels with it.
+_SERVER_SIDE = ("token_endpoint", "jwks_uri", "userinfo_endpoint", "revocation_endpoint")
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    """Scheme, host and port, as RFC 6454 compares them: case-insensitive
+    scheme and host, the default port made explicit."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise DiscoveryError("discovery document holds a malformed URL") from exc
+    scheme = parts.scheme.lower()
+    if port is None:
+        port = {"https": 443, "http": 80}.get(scheme)
+    return scheme, (parts.hostname or "").lower(), port
+
+
 def discovery_url(issuer: str) -> str:
     """Where the document lives. Pure, and the only URL this library builds."""
     return f"{issuer.rstrip('/')}{DISCOVERY_PATH}"
@@ -164,6 +187,14 @@ def parse_discovery_document(payload: Any, *, issuer: str) -> DiscoveryDocument:
         value = payload.get(key)
         if not isinstance(value, str) or not value:
             raise DiscoveryError(f"discovery document lacks {key}")
+
+    origin = _origin(expected)
+    for key in _SERVER_SIDE:
+        value = payload.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or _origin(value) != origin:
+            raise DiscoveryError(f"discovery document puts {key} off the issuer's origin")
 
     return DiscoveryDocument(issuer=expected, claims=dict(payload))
 
@@ -234,9 +265,9 @@ def discover(
     url = discovery_url(key)
     try:
         if client is not None:
-            response = client.get(url, timeout=timeout)
+            response = client.get(url, timeout=timeout, follow_redirects=False)
         else:
-            with httpx.Client(timeout=timeout, follow_redirects=True) as owned:
+            with httpx.Client(timeout=timeout, follow_redirects=False) as owned:
                 response = owned.get(url)
     except httpx.HTTPError as exc:
         raise DiscoveryError(f"discovery request failed: {type(exc).__name__}") from exc
@@ -264,9 +295,9 @@ async def async_discover(
     url = discovery_url(key)
     try:
         if client is not None:
-            response = await client.get(url, timeout=timeout)
+            response = await client.get(url, timeout=timeout, follow_redirects=False)
         else:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as owned:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as owned:
                 response = await owned.get(url)
     except httpx.HTTPError as exc:
         raise DiscoveryError(f"discovery request failed: {type(exc).__name__}") from exc
