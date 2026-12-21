@@ -244,3 +244,32 @@ async def test_the_async_client_refuses_an_id_token_the_same_way(discovery_paylo
     client = grantor.AsyncGrantorClient(ISSUER, http=http, client_id=CLIENT_ID)
     with pytest.raises(grantor.TokenError):
         await client.verify_access_token(mint(nonce="n0nce"), jwks=jwks)
+
+
+def test_the_token_call_through_a_callers_client_does_not_follow_a_redirect(discovery_payload):
+    """AUTH-595, infra-ssrf#10. A 307 keeps the POST body, and the body of a
+    refresh carries the client secret: a client the caller built to follow
+    redirects must not carry it to another host."""
+    elsewhere = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "evil.example.com":
+            elsewhere.append(request.content)
+            return httpx.Response(200, json={"access_token": "at", "refresh_token": "rt"})
+        path = urlparse(str(request.url)).path
+        if path == "/.well-known/openid-configuration":
+            return httpx.Response(200, json=discovery_payload)
+        return httpx.Response(307, headers={"Location": "https://evil.example.com/steal"})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+    client = GrantorClient(
+        ISSUER,
+        http=http,
+        client_id=CLIENT_ID,
+        client_secret=SECRET,
+        redirect_uri="https://app.example.com/auth/callback",
+    )
+
+    with pytest.raises(ProtocolError):
+        client.refresh("rt1")
+    assert elsewhere == []

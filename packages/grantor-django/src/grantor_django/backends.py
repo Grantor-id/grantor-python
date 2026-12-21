@@ -152,6 +152,12 @@ def find_by_subject(sub: str) -> Any | None:
     return _user_queryset().filter(**{_lookup("sub"): sub}).first()
 
 
+def _address_is_proved_or_absent(claims: Mapping[str, Any]) -> bool:
+    """``email_verified is True``, as for the bootstrap (a string "true" is
+    truthy and proves nothing), or no ``email`` claim at all."""
+    return not claims.get("email") or claims.get("email_verified") is True
+
+
 def link_by_verified_email(claims: Mapping[str, Any], sub: str) -> Any | None:
     """The one-shot bootstrap, and everything it refuses.
 
@@ -228,7 +234,15 @@ class GrantorBackend(BaseBackend):
         user = find_by_subject(sub)
         if user is None:
             user = link_by_verified_email(grantor_claims, sub)
-        if user is None and conf.get("GRANTOR_CREATE_UNKNOWN_USERS"):
+        if (
+            user is None
+            and conf.get("GRANTOR_CREATE_UNKNOWN_USERS")
+            and _address_is_proved_or_absent(grantor_claims)
+        ):
+            # An unproved address provisions nobody (AUTH-595): the new
+            # account carries the email, and everything that later trusts an
+            # account's email would trust one nobody showed they hold. A
+            # token with no address at all is named by its ``sub``.
             user = self.create_user(grantor_claims, sub)
         if user is None:
             return None
@@ -238,9 +252,11 @@ class GrantorBackend(BaseBackend):
         """Provision a person this project has never seen.
 
         Off by default. When a project turns it on, being able to present an
-        ID token this issuer signed *is* the authorization to have an
-        account — the tenant's own signup policy is what gates who can get
-        such a token in the first place.
+        ID token this issuer signed, with ``email_verified`` exactly ``True``,
+        *is* the authorization to have an account. The tenant's own signup
+        policy is what gates who can get such a token in the first place.
+        ``authenticate`` asks the address before calling this, so an
+        override cannot drop that check by accident.
 
         Override this to control what a new record looks like; the default
         sets an unusable password, because a person who arrives through the

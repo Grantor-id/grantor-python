@@ -243,7 +243,10 @@ class GrantorClient(_Base):
         def call(client: httpx.Client) -> httpx.Response:
             if method == "GET":
                 return client.get(
-                    request.url, headers=request.headers or None, timeout=self.timeout
+                    request.url,
+                    headers=request.headers or None,
+                    timeout=self.timeout,
+                    follow_redirects=False,
                 )
             return client.post(
                 request.url,
@@ -251,6 +254,7 @@ class GrantorClient(_Base):
                 auth=request.auth or httpx.USE_CLIENT_DEFAULT,
                 headers=request.headers or None,
                 timeout=self.timeout,
+                follow_redirects=False,
             )
 
         try:
@@ -401,7 +405,10 @@ class AsyncGrantorClient(_Base):
         async def call(client: httpx.AsyncClient) -> httpx.Response:
             if method == "GET":
                 return await client.get(
-                    request.url, headers=request.headers or None, timeout=self.timeout
+                    request.url,
+                    headers=request.headers or None,
+                    timeout=self.timeout,
+                    follow_redirects=False,
                 )
             return await client.post(
                 request.url,
@@ -409,6 +416,7 @@ class AsyncGrantorClient(_Base):
                 auth=request.auth or httpx.USE_CLIENT_DEFAULT,
                 headers=request.headers or None,
                 timeout=self.timeout,
+                follow_redirects=False,
             )
 
         try:

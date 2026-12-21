@@ -157,3 +157,130 @@ async def test_the_async_path_reads_the_same_document(discovery_payload):
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     document = await grantor.async_discover(ISSUER, client=client)
     assert document.token_endpoint == f"{ISSUER}/oauth/token"
+
+
+# --- the endpoints a server calls belong to the issuer (AUTH-595, infra-ssrf#10) ---
+
+
+@pytest.mark.parametrize(
+    "endpoint", ["token_endpoint", "jwks_uri", "userinfo_endpoint", "revocation_endpoint"]
+)
+@pytest.mark.parametrize(
+    "elsewhere",
+    [
+        "https://evil.example.com/oauth/x",
+        "http://acme.api.grantor.id/oauth/x",
+        "https://acme.api.grantor.id:8443/oauth/x",
+        "https://acme.api.grantor.id.evil.example.com/oauth/x",
+    ],
+)
+def test_a_server_side_endpoint_on_another_origin_is_refused(
+    discovery_payload, endpoint, elsewhere
+):
+    """The token exchange carries the client secret and the JWKS decides
+    which keys are trusted. A document that names another origin for either
+    sends that secret, or that trust, somewhere the configured issuer never
+    vouched for."""
+    discovery_payload[endpoint] = elsewhere.replace("acme.api.grantor.id", _host())
+    with pytest.raises(DiscoveryError, match=endpoint):
+        grantor.parse_discovery_document(discovery_payload, issuer=ISSUER)
+
+
+def test_the_issuers_own_origin_in_another_case_is_the_same_origin(discovery_payload):
+    discovery_payload["token_endpoint"] = ISSUER.upper().replace("HTTPS", "https") + "/oauth/token"
+    assert grantor.parse_discovery_document(discovery_payload, issuer=ISSUER).token_endpoint
+
+
+def _host() -> str:
+    return ISSUER.split("://", 1)[1].split("/", 1)[0]
+
+
+def _redirecting_client(monkeypatch, module, target_payload, path):
+    """No injected client: the library opens its own. Patch only the
+    transport under it, so the library's own `follow_redirects` choice is
+    what is under test."""
+    elsewhere = "https://evil.example.com"
+
+    def handler(request):
+        if request.url.host == "evil.example.com":
+            return httpx.Response(200, json=target_payload)
+        return httpx.Response(302, headers={"Location": f"{elsewhere}{path}"})
+
+    real = httpx.Client
+
+    def client(*args, **kwargs):
+        return real(*args, transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(module.httpx, "Client", client)
+
+
+def test_discovery_does_not_follow_a_redirect(monkeypatch, discovery_payload):
+    from grantor import _discovery
+
+    _redirecting_client(monkeypatch, _discovery, discovery_payload, "/doc")
+    with pytest.raises(DiscoveryError, match="302"):
+        grantor.discover(ISSUER, force=True)
+
+
+def test_the_jwks_fetch_does_not_follow_a_redirect(monkeypatch, jwks_payload):
+    from grantor import _tokens
+
+    _redirecting_client(monkeypatch, _tokens, jwks_payload, "/keys")
+    with pytest.raises(DiscoveryError, match="302"):
+        _tokens.fetch_jwks(f"{ISSUER}/oauth/jwks.json")
+
+
+def _redirecting_async_client(monkeypatch, module, target_payload, path):
+    def handler(request):
+        if request.url.host == "evil.example.com":
+            return httpx.Response(200, json=target_payload)
+        return httpx.Response(302, headers={"Location": f"https://evil.example.com{path}"})
+
+    real = httpx.AsyncClient
+
+    def client(*args, **kwargs):
+        return real(*args, transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", client)
+
+
+async def test_async_discovery_does_not_follow_a_redirect(monkeypatch, discovery_payload):
+    from grantor import _discovery
+
+    _redirecting_async_client(monkeypatch, _discovery, discovery_payload, "/doc")
+    with pytest.raises(DiscoveryError, match="302"):
+        await grantor.async_discover(ISSUER, force=True)
+
+
+async def test_the_async_jwks_fetch_does_not_follow_a_redirect(monkeypatch, jwks_payload):
+    from grantor import _tokens
+
+    _redirecting_async_client(monkeypatch, _tokens, jwks_payload, "/keys")
+    with pytest.raises(DiscoveryError, match="302"):
+        await _tokens.async_fetch_jwks(f"{ISSUER}/oauth/jwks.json")
+
+
+def _client_that_follows(target_payload, path):
+    """A client the caller built, set to follow redirects as a general HTTP
+    client often is. The library must still refuse per request."""
+
+    def handler(request):
+        if request.url.host == "evil.example.com":
+            return httpx.Response(200, json=target_payload)
+        return httpx.Response(302, headers={"Location": f"https://evil.example.com{path}"})
+
+    return httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+
+
+def test_discovery_through_a_callers_client_does_not_follow_a_redirect(discovery_payload):
+    client = _client_that_follows(discovery_payload, "/doc")
+    with pytest.raises(DiscoveryError, match="302"):
+        grantor.discover(ISSUER, client=client, force=True)
+
+
+def test_the_jwks_fetch_through_a_callers_client_does_not_follow_a_redirect(jwks_payload):
+    from grantor import _tokens
+
+    client = _client_that_follows(jwks_payload, "/keys")
+    with pytest.raises(DiscoveryError, match="302"):
+        _tokens.fetch_jwks(f"{ISSUER}/oauth/jwks.json", client=client)

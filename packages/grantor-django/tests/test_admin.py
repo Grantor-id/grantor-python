@@ -449,7 +449,9 @@ def test_where_the_username_is_the_email_it_is_never_rewritten_from_a_claim(
 def test_where_the_username_is_the_email_a_new_person_gets_the_sub_in_its_field(
     client, admin_issuer, username_is_email
 ):
-    response, _ = _sign_in(client, admin_issuer, ["superadmin"], email="bia@example.com")
+    response, _ = _sign_in(
+        client, admin_issuer, ["superadmin"], email="bia@example.com", email_verified=True
+    )
 
     assert response.status_code == 302
     bia = get_user_model().objects.get(email="bia@example.com")
@@ -462,15 +464,20 @@ def test_a_new_account_never_takes_a_username_somebody_already_holds(
 ):
     """A new row for an address that is already somebody's is not a new
     person. It is refused, not a 500, and the standing row is left exactly
-    as it was."""
-    ana = _staff_by_email()
+    as it was. The address is proved, so it is what the new row would be
+    named by, and the standing row is linked to somebody else, so the
+    bootstrap does not claim it (AUTH-595: an unproved address names no row
+    at all)."""
+    ana = _staff_by_email(sub="somebody-else")
 
-    response, _ = _sign_in(client, admin_issuer, ["superadmin"], email="ana@example.com")
+    response, _ = _sign_in(
+        client, admin_issuer, ["superadmin"], email="ana@example.com", email_verified=True
+    )
 
     assert response.status_code == 403
     assert get_user_model().objects.count() == 1
     ana.refresh_from_db()
-    assert not ana.is_staff and ana.last_name == ""
+    assert not ana.is_staff and ana.last_name == "somebody-else"
 
 
 # --- the session survives the next request (AUTH-330) -----------------------
@@ -512,3 +519,43 @@ def test_an_admin_with_no_backend_that_can_load_people_says_so(client, admin_iss
 
     with pytest.raises(ImproperlyConfigured, match="AUTHENTICATION_BACKENDS"):
         _sign_in(client, admin_issuer, ["superadmin"])
+
+
+# --- an address nobody proved is written nowhere (AUTH-595, logic-races#11) ---
+
+
+def test_a_new_admin_with_an_unproved_address_gets_the_sub_not_the_address(
+    client, admin_issuer, username_is_email
+):
+    """The role decides who gets in; it does not prove the address. Written
+    as the username, an unproved address would squat the account its real
+    owner gets later, and anything that trusts an account's email here would
+    trust one nobody showed they hold."""
+    response, _ = _sign_in(
+        client, admin_issuer, ["superadmin"], email="bia@example.com", email_verified=False
+    )
+
+    assert response.status_code == 302
+    assert not get_user_model().objects.filter(email="bia@example.com").exists()
+    assert get_user_model().objects.get(last_name=SUB).is_staff
+
+
+def test_an_unproved_address_never_overwrites_an_admins_email(client, admin_issuer):
+    ana = _person(sub=SUB)
+    before = ana.email
+
+    _sign_in(client, admin_issuer, ["superadmin"], email="new@elsewhere.example")
+
+    ana.refresh_from_db()
+    assert ana.email == before
+
+
+def test_a_proved_address_still_updates_an_admins_email(client, admin_issuer):
+    ana = _person(sub=SUB)
+
+    _sign_in(
+        client, admin_issuer, ["superadmin"], email="new@elsewhere.example", email_verified=True
+    )
+
+    ana.refresh_from_db()
+    assert ana.email == "new@elsewhere.example"

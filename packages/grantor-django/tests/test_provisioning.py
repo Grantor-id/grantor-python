@@ -63,3 +63,35 @@ def test_an_inactive_person_is_refused(client, issuer, settings, local_user):
 
     response = _sign_in(client, issuer)
     assert response["Location"].endswith("grantor_error=account_not_found")
+
+
+@pytest.mark.parametrize("verified", [False, "true", None])
+def test_an_address_nobody_proved_provisions_nobody(client, issuer, settings, verified):
+    """logic-races#11 (AUTH-595). Provisioning under an unproved address
+    writes that address into a new account, and everything that later trusts
+    an account's email (the bootstrap, the project's own lookups) trusts an
+    address nobody showed they hold. Only ``email_verified is True`` counts,
+    the same rule the bootstrap applies: a string ``"true"`` is not proof.
+    """
+    settings.GRANTOR_SUBJECT_FIELD = "username"
+    settings.GRANTOR_CREATE_UNKNOWN_USERS = True
+    claims = {"email": "new@example.com"}
+    if verified is not None:
+        claims["email_verified"] = verified
+    response = _sign_in(client, issuer, **claims)
+
+    assert response["Location"].endswith("grantor_error=account_not_found")
+    assert not get_user_model().objects.filter(username=SUB).exists()
+    assert not get_user_model().objects.filter(email="new@example.com").exists()
+
+
+def test_a_token_that_carries_no_address_still_provisions_by_its_subject(client, issuer, settings):
+    """No ``email`` at all is nothing to prove: a resource server whose access
+    tokens never carry the email scope gets an account named by the ``sub``,
+    as before, and no address is stored."""
+    settings.GRANTOR_SUBJECT_FIELD = "username"
+    settings.GRANTOR_CREATE_UNKNOWN_USERS = True
+    response = _sign_in(client, issuer)
+
+    assert response["Location"] == "/"
+    assert get_user_model().objects.get(username=SUB).email == ""
