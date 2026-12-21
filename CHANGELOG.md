@@ -6,7 +6,13 @@ after a release is a list of commits.
 Both packages move in lockstep through `0.x` and share one entry per
 release; they decouple at `1.0.0`.
 
-## 0.1.8 · unreleased
+## 0.2.0 · 2026-12-21
+
+**Breaking: provisioning now requires `email_verified` to be `true`.** A
+project with `GRANTOR_CREATE_UNKNOWN_USERS` on no longer creates an account
+for an address the token does not say was proved. A sign-in without it ends
+at `grantor_error=account_not_found`. The minor version moves because of
+this; read the first entry below before upgrading.
 
 ### Changed (breaking)
 
@@ -50,7 +56,7 @@ release; they decouple at `1.0.0`.
   the endpoint. The token exchange carries the client secret; it now goes
   only to the issuer it was configured for. The browser-facing
   endpoints are not bound (AUTH-595, infra-ssrf#10).
-- `grantor-django` requires `grantor>=0.1.8`.
+- `grantor-django` requires `grantor>=0.2.0`.
 
 ## 0.1.7 · 2026-10-06
 
