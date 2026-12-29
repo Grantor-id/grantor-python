@@ -130,6 +130,9 @@ _DEFAULTS: dict[str, Any] = {
     # model's manager never runs, so rows it excludes are back in scope.
     # Without this a soft-deleted profile authenticates.
     "GRANTOR_USER_QUERYSET": None,
+    # A dotted path to `handler(event)`, called for each verified security
+    # event by `grantor_django.events.receive`.
+    "GRANTOR_EVENT_HANDLER": None,
 }
 
 
@@ -270,5 +273,18 @@ def check_configuration() -> list[str]:
         problems.append(
             "GRANTOR_AUTH_METHOD must be 'client_secret_basic' or 'client_secret_post'."
         )
+
+    handler = get("GRANTOR_EVENT_HANDLER")
+    if handler:
+        from django.utils.module_loading import import_string
+
+        try:
+            usable = callable(import_string(handler))
+        except (ImportError, TypeError, AttributeError):
+            usable = False
+        if not usable:
+            problems.append("GRANTOR_EVENT_HANDLER must be the dotted path of a function.")
+        if get("GRANTOR_ENABLED") and not getattr(settings, "GRANTOR_CLIENT_ID", None):
+            problems.append("GRANTOR_EVENT_HANDLER needs GRANTOR_CLIENT_ID: events name it.")
 
     return problems

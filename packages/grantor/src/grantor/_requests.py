@@ -176,11 +176,14 @@ def exchange_code_request(
     *,
     auth: ClientAuth,
     code: str,
-    redirect_uri: str,
+    redirect_uri: str | None,
     code_verifier: str,
     resource: str | None = None,
 ) -> TokenRequest:
     """The authorization-code exchange, described.
+
+    ``redirect_uri`` is ``None`` for one kind of code only: the one an
+    embedded sign-in answers, which no browser carried anywhere.
 
     ``redirect_uri`` must be byte-identical to the one in the authorization
     request — a difference of one trailing slash is ``invalid_grant`` at the
@@ -190,9 +193,10 @@ def exchange_code_request(
     data: dict[str, Any] = {
         "grant_type": "authorization_code",
         "code": code,
-        "redirect_uri": redirect_uri,
         "code_verifier": code_verifier,
     }
+    if redirect_uri is not None:
+        data["redirect_uri"] = redirect_uri
     if resource is not None:
         data["resource"] = resource
     basic = auth.apply(data)
