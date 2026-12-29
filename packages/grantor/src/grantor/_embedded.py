@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import ipaddress
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any, ClassVar, Protocol
 
 from ._discovery import DiscoveryDocument
@@ -112,11 +112,15 @@ class EmbeddedAttempt:
         return asdict(self)
 
     @classmethod
-    def load(cls, values: Mapping[str, str]) -> EmbeddedAttempt:
-        try:
-            return cls(**{name: str(value) for name, value in values.items()})
-        except TypeError:
-            pass
+    def load(cls, values: Mapping[str, str] | None) -> EmbeddedAttempt:
+        """What :meth:`dump` gave. :class:`GrantorError` when it is not that,
+        an expired session's ``None`` included."""
+        if isinstance(values, Mapping):
+            known = {f.name: str(values[f.name]) for f in fields(cls) if f.name in values}
+            if {"flow", "code_verifier", "nonce"} <= known.keys():
+                return cls(**known)
+            del known
+        del values
         raise GrantorError("this is not a stored embedded attempt")
 
 
@@ -184,7 +188,8 @@ class SignUpDetails(EmbeddedAnswer):
     in and it is never shown as a verified email.
 
     ``reference`` is your own name for this sign-up. Choose a new one for
-    each, and store it before you send this.
+    each, and store it before you send this. Sent again with a correction, a
+    sign-up keeps its reference.
     """
 
     opens = (SIGN_UP,)
@@ -351,9 +356,12 @@ EmbeddedResult = EmbeddedStep | EmbeddedCode | PasswordUpdated
 class EmbeddedError(ProtocolError):
     """The issuer refused. ``str()`` is the bare code and nothing else.
 
-    ``attempt`` is what to send the next answer with, or ``None`` when this
-    attempt is over and the person starts again. ``step`` is the step to show
-    again, when the issuer named one.
+    ``attempt`` is what to send the next answer with, or ``None`` when the
+    person starts again. ``step`` is the step to show again, when the issuer
+    named one; with an ``attempt`` and no ``step``, show the same one.
+
+    An attempt can have ended without the issuer saying so. The next answer is
+    then :class:`EmbeddedSessionEnded`.
     """
 
     def __init__(
@@ -379,7 +387,10 @@ class EmbeddedError(ProtocolError):
 
 class EmbeddedInvalidRequest(EmbeddedError):
     """``invalid_request``: something in the request cannot be used. After a
-    refused password, ``password_errors`` says which rules it broke."""
+    refused password, ``password_errors`` says which rules it broke.
+
+    Also raised with no request made (``status`` is ``None``) when the person
+    left a field blank or typed something that is not text."""
 
 
 class EmbeddedDenied(EmbeddedError):
@@ -410,7 +421,9 @@ class EmbeddedUnavailable(EmbeddedError):
     """No usable answer: the network, a server error, or the same request
     still running.
 
-    ``attempt`` is the one you sent. **For the last request of a sign-up,
+    With a ``step``, the issuer could not send a code: go on from there.
+    Without one, ``attempt`` is the one you sent, or ``None`` after a first
+    request, which you start again. **For the last request of a sign-up,
     repeat exactly that request**, within two minutes: the issuer answers for
     the same account and never makes a second. Any other request may have
     arrived, and repeating it can answer :class:`EmbeddedSessionEnded`.
@@ -428,6 +441,10 @@ _BY_CODE: dict[str, type[EmbeddedError]] = {
     "account_exists": EmbeddedAccountExists,
     "temporarily_unavailable": EmbeddedUnavailable,
 }
+
+
+#: Refusals the issuer can answer with the attempt untouched.
+_MAY_GO_ON = (EmbeddedInvalidRequest, EmbeddedSlowDown, EmbeddedUnavailable)
 
 
 # --- requests ------------------------------------------------------------------
@@ -454,22 +471,48 @@ def _end_user_address(auth: ClientAuth, value: str | None) -> dict[str, str]:
     return {"end_user_address": str(address)}
 
 
-def _request(
-    discovery: DiscoveryDocument, auth: ClientAuth, data: Mapping[str, Any]
-) -> TokenRequest:
+def _request(url: str, auth: ClientAuth, data: Mapping[str, Any]) -> TokenRequest:
+    """Nothing here may refuse: this frame holds what the person typed."""
     body = {name: value for name, value in data.items() if value not in (None, "")}
     basic = auth.apply(body)
-    return TokenRequest(
-        url=discovery.require("authorization_challenge_endpoint"), data=body, auth=basic
-    )
+    return TokenRequest(url=url, data=body, auth=basic)
 
 
-def _checked(answer: EmbeddedAnswer, flow: str, attempt: EmbeddedAttempt) -> EmbeddedAttempt:
-    if isinstance(answer, SignUpDetails):
-        if answer.email_attested is not True:
-            raise GrantorError("an embedded sign-up needs email_attested=True: check it first")
-        return replace(attempt, reference=answer.reference)
-    return attempt
+def _unusable(answer: EmbeddedAnswer) -> str:
+    """The first field that is blank or is not text, or nothing.
+
+    A blank one would not be sent, and the issuer would read the request as
+    another: a code left empty asks for a new code. A lone surrogate, which
+    JSON can carry, cannot be encoded."""
+    for name, value in answer.params().items():
+        # A password may be made of anything, spaces included.
+        if not (value if name.endswith("password") else value.strip()):
+            return f"{name} is blank"
+        try:
+            value.encode()
+        except UnicodeError:
+            return f"{name} is not text"
+    return ""
+
+
+def _checked(answer: EmbeddedAnswer, attempt: EmbeddedAttempt) -> EmbeddedAttempt:
+    if isinstance(answer, SignUpDetails) and answer.email_attested is not True:
+        raise GrantorError("an embedded sign-up needs email_attested=True: check it first")
+    problem = _unusable(answer)
+    if problem:
+        raise EmbeddedInvalidRequest("invalid_request", attempt=_live(attempt), description=problem)
+    if not isinstance(answer, SignUpDetails):
+        return attempt
+    if attempt.reference not in ("", answer.reference):
+        # The issuer may still hold the first one, and the final request is
+        # recognised by it.
+        raise GrantorError("a corrected sign-up keeps its reference")
+    return replace(attempt, reference=answer.reference)
+
+
+def _live(attempt: EmbeddedAttempt) -> EmbeddedAttempt | None:
+    """The attempt, if there is anything to answer it with."""
+    return attempt if attempt.auth_session else None
 
 
 def embedded_start_request(
@@ -495,14 +538,15 @@ def embedded_start_request(
         raise GrantorError(f"flow must be one of {', '.join(FLOWS)}")
     if answer is not None and flow not in answer.opens:
         raise GrantorError(f"{type(answer).__name__} cannot start a {flow}")
+    url = discovery.require("authorization_challenge_endpoint")
     pair = pkce or generate_pkce()
     attempt = EmbeddedAttempt(
         flow=flow, code_verifier=pair.verifier, nonce=generate_nonce(), resource=resource or ""
     )
     if answer is not None:
-        attempt = _checked(answer, flow, attempt)
+        attempt = _checked(answer, attempt)
     return attempt, _request(
-        discovery,
+        url,
         auth,
         {
             "response_type": "code",
@@ -531,9 +575,10 @@ def embedded_answer_request(
     """Every later request, and the attempt it leaves behind."""
     if not attempt.auth_session:
         raise GrantorError("this attempt was never answered: start it first")
-    attempt = _checked(answer, attempt.flow, attempt)
+    url = discovery.require("authorization_challenge_endpoint")
+    attempt = _checked(answer, attempt)
     return attempt, _request(
-        discovery,
+        url,
         auth,
         {
             "grantor_flow": attempt.flow,
@@ -613,7 +658,7 @@ def read_embedded_response(
     if not isinstance(body, Mapping):
         # Something in front of the issuer answered. The request may have
         # arrived, so the attempt is kept.
-        return EmbeddedUnavailable(f"http_{status}", status=status, attempt=attempt)
+        return EmbeddedUnavailable(f"http_{status}", status=status, attempt=_live(attempt))
 
     if status == 200:
         code = body.get("authorization_code")
@@ -633,10 +678,13 @@ def read_embedded_response(
         return step
 
     kind = _BY_CODE.get(error, EmbeddedError)
-    if status >= 500 and not isinstance(body.get("error"), str):
+    if status >= 500:
+        # Whatever it says: this may be a gateway and not the issuer.
         kind = EmbeddedUnavailable
-    if kind is EmbeddedUnavailable and going_on is None and not body.get("grantor_step"):
-        going_on = attempt
+    if going_on is None and kind in _MAY_GO_ON and not body.get("grantor_step"):
+        # Refused before the issuer looked at the attempt, most often: a
+        # limit, or a request it could not read. What was sent still works.
+        going_on = _live(attempt)
     return kind(
         error,
         status=status,
@@ -650,4 +698,4 @@ def read_embedded_response(
 
 def embedded_unreachable(attempt: EmbeddedAttempt) -> EmbeddedUnavailable:
     """What to raise when no answer came at all."""
-    return EmbeddedUnavailable("issuer_unreachable", attempt=attempt)
+    return EmbeddedUnavailable("issuer_unreachable", attempt=_live(attempt))

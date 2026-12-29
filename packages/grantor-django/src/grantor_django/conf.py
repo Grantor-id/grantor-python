@@ -13,6 +13,7 @@ person looking at the error is not the person who can fix it.
 
 from __future__ import annotations
 
+from inspect import iscoroutinefunction
 from typing import Any
 
 from django.conf import settings
@@ -279,11 +280,14 @@ def check_configuration() -> list[str]:
         from django.utils.module_loading import import_string
 
         try:
-            usable = callable(import_string(handler))
+            function = import_string(handler)
+            usable = callable(function) and not iscoroutinefunction(function)
         except (ImportError, TypeError, AttributeError):
             usable = False
         if not usable:
-            problems.append("GRANTOR_EVENT_HANDLER must be the dotted path of a function.")
+            problems.append(
+                "GRANTOR_EVENT_HANDLER must be the dotted path of a function that is not async."
+            )
         if get("GRANTOR_ENABLED") and not getattr(settings, "GRANTOR_CLIENT_ID", None):
             problems.append("GRANTOR_EVENT_HANDLER needs GRANTOR_CLIENT_ID: events name it.")
 

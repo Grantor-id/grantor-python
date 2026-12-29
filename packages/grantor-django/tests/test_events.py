@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+import django
 import jwt
 import pytest
 from django.contrib.auth import get_user_model
@@ -29,6 +30,18 @@ def on_event(event):
 def on_event_broken(event):
     get_user_model().objects.create(username=event.jti)
     raise RuntimeError("no")
+
+
+async def on_event_async(event):
+    seen.append(event)
+
+
+class AsyncWithoutSayingSo:
+    def __call__(self, event):
+        return on_event_async(event)
+
+
+on_event_disguised = AsyncWithoutSayingSo()
 
 
 @pytest.fixture(autouse=True)
@@ -117,6 +130,30 @@ def test_a_handler_that_fails_keeps_nothing_and_is_tried_again(signed, settings)
     assert kept() == 0
 
 
+@pytest.mark.parametrize("name", ["on_event_async", "on_event_disguised"])
+def test_an_async_handler_never_ran_so_it_is_not_a_202(signed, settings, name):
+    settings.GRANTOR_EVENT_HANDLER = f"{__name__}.{name}"
+    assert deliver(signed(), raise_request_exception=False).status_code == 500
+    assert seen == []
+
+
+@pytest.mark.skipif(django.VERSION < (5, 1), reason="the middleware came with 5.1")
+def test_the_issuer_is_not_sent_to_a_login_page(signed, settings):
+    settings.MIDDLEWARE = [
+        *settings.MIDDLEWARE,
+        "django.contrib.auth.middleware.LoginRequiredMiddleware",
+    ]
+    assert deliver(signed()).status_code == 202
+
+
+def test_junk_costs_the_issuer_no_request(issuer, monkeypatch):
+    def asked():
+        raise AssertionError("asked the issuer")
+
+    monkeypatch.setattr("grantor_django.conf.http_client", asked)
+    assert deliver("a.b.c").status_code == 400
+
+
 def test_an_issuer_that_cannot_be_read_is_not_a_refusal(signed, issuer):
     raw = signed()
     issuer["discovery"]["issuer"] = "https://somebody.else"
@@ -139,7 +176,9 @@ def test_no_handler_is_a_mistake_and_not_a_202(signed, settings):
         deliver(signed())
 
 
-@pytest.mark.parametrize("path", ["nowhere", "nowhere.at_all", f"{__name__}.JTI", 7])
+@pytest.mark.parametrize(
+    "path", ["nowhere", "nowhere.at_all", f"{__name__}.JTI", f"{__name__}.on_event_async", 7]
+)
 def test_a_handler_that_is_none_is_said_at_boot(settings, path):
     assert conf.check_configuration() == []
     settings.GRANTOR_EVENT_HANDLER = path

@@ -23,6 +23,7 @@ from ._embedded import (
     EmbeddedCode,
     EmbeddedError,
     EmbeddedResult,
+    _seconds,
     embedded_answer_request,
     embedded_start_request,
     embedded_unreachable,
@@ -125,11 +126,10 @@ class TokenResponse:
         access_token = payload.get("access_token")
         if not isinstance(access_token, str) or not access_token:
             raise ProtocolError("token response carried no access token")
-        expires_in = payload.get("expires_in")
         return cls(
             access_token=access_token,
             token_type=str(payload.get("token_type") or "Bearer"),
-            expires_in=int(expires_in) if isinstance(expires_in, (int, float, str)) else None,
+            expires_in=_seconds(payload.get("expires_in")),
             refresh_token=payload.get("refresh_token"),
             id_token=payload.get("id_token"),
             scope=payload.get("scope"),
@@ -152,6 +152,13 @@ def _auth_for(client_id: str, client_secret: str | None, method: str) -> ClientA
     if method == "client_secret_post":
         return client_secret_post(client_id, client_secret)
     return client_secret_basic(client_id, client_secret)
+
+
+def _without_frames(exc: BaseException) -> BaseException:
+    """The same exception with nothing of where it came from, because those
+    frames hold secrets."""
+    exc.__cause__ = exc.__context__ = None
+    return exc.with_traceback(None)
 
 
 def _json_or_refuse(response: httpx.Response) -> Mapping[str, Any]:
@@ -286,10 +293,18 @@ class GrantorClient(_Base):
             with httpx.Client(timeout=self.timeout, follow_redirects=False) as owned:
                 return call(owned)
         except httpx.HTTPError as exc:
-            failure = type(exc).__name__
+            failure = f"issuer unreachable: {type(exc).__name__}"
+        except UnicodeError:
+            # Its arguments hold the whole text that could not be encoded.
+            failure = "the request cannot be encoded"
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                raise
+            # A cancelled call, above all: `wait_for` chains it.
+            raise _without_frames(exc) from None
         # Outside the handler: the HTTP library's frames hold the form, and
         # a chained exception would carry them to an error reporter.
-        raise ProtocolError(f"issuer unreachable: {failure}")
+        raise ProtocolError(failure)
 
     def exchange_code(
         self,
@@ -467,6 +482,14 @@ class GrantorClient(_Base):
 
         Never queue this, and never call it twice for one code.
         """
+        try:
+            return self._finish_embedded(done, jwks)
+        except GrantorError as exc:
+            refused = _without_frames(exc)
+        # Outside the handler: the frames below hold the tokens as text.
+        raise refused
+
+    def _finish_embedded(self, done: EmbeddedCode, jwks: JwksCache | None) -> EmbeddedSignIn:
         request = exchange_code_request(
             self.discovery(),
             auth=self._auth,
@@ -552,10 +575,18 @@ class AsyncGrantorClient(_Base):
             async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as owned:
                 return await call(owned)
         except httpx.HTTPError as exc:
-            failure = type(exc).__name__
+            failure = f"issuer unreachable: {type(exc).__name__}"
+        except UnicodeError:
+            # Its arguments hold the whole text that could not be encoded.
+            failure = "the request cannot be encoded"
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                raise
+            # A cancelled call, above all: `wait_for` chains it.
+            raise _without_frames(exc) from None
         # Outside the handler: the HTTP library's frames hold the form, and
         # a chained exception would carry them to an error reporter.
-        raise ProtocolError(f"issuer unreachable: {failure}")
+        raise ProtocolError(failure)
 
     async def exchange_code(
         self,
@@ -721,6 +752,14 @@ class AsyncGrantorClient(_Base):
 
         Never queue this, and never call it twice for one code.
         """
+        try:
+            return await self._finish_embedded(done, jwks)
+        except GrantorError as exc:
+            refused = _without_frames(exc)
+        # Outside the handler: the frames below hold the tokens as text.
+        raise refused
+
+    async def _finish_embedded(self, done: EmbeddedCode, jwks: JwksCache | None) -> EmbeddedSignIn:
         request = exchange_code_request(
             await self.discovery(),
             auth=self._auth,

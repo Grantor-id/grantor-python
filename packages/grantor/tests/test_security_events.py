@@ -134,6 +134,16 @@ def test_not_a_token_at_all(verify, raw):
     assert refused.value.err == "invalid_request"
 
 
+def test_an_algorithm_discovery_did_not_name_is_worth_another_try(post, jwks, discovery_payload):
+    """The document is cached, and the issuer may have changed since."""
+    document = grantor.parse_discovery_document(
+        {**discovery_payload, "id_token_signing_alg_values_supported": ["ES256"]}, issuer=ISSUER
+    )
+    with pytest.raises(grantor.SecurityEventError) as refused:
+        grantor.verify_security_event(post(), discovery=document, audience=CLIENT_ID, jwks=jwks)
+    assert refused.value.err == "authentication_failed"
+
+
 def test_both_clients_verify_for_their_own_id(discovery_payload, jwks, post):
     def serve(request):
         return httpx.Response(200, json=discovery_payload)

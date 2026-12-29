@@ -84,6 +84,10 @@ class Issuer:
         self.forms.append({name: value[0] for name, value in form.items()})
         self.headers.append(request.headers)
         if request.url.path == "/oauth/token":
+            if isinstance(self.token, Exception):
+                raise self.token
+            if isinstance(self.token, httpx.Response):
+                return self.token
             return httpx.Response(200, json=self.token)
         assert str(request.url) == CHALLENGE
         answer = self.answers.pop(0)
@@ -270,9 +274,8 @@ class TestALaterRequest:
     def test_an_attempt_survives_a_session_store(self):
         attempt = an_attempt(resource="https://api.example.com", reference="order-42")
         assert EmbeddedAttempt.load(attempt.dump()) == attempt
-        for broken in ({}, {"flow": "sign-in", "other": "x"}):
-            with pytest.raises(grantor.GrantorError):
-                EmbeddedAttempt.load(broken)
+        # One a later version stored, read after a rollback.
+        assert EmbeddedAttempt.load({**attempt.dump(), "later": "x"}) == attempt
 
 
 class TestSignUp:
@@ -293,15 +296,27 @@ class TestSignUp:
             client.answer_embedded(an_attempt("sign-up"), unchecked, end_user_address=ADDRESS)
         assert issuer.forms == []
 
-    @pytest.mark.parametrize("lost", ["network", "running", "gateway"])
+    def test_a_correction_keeps_its_reference(self, issuer, client):
+        issuer.asks("phone-code")
+        held = an_attempt("sign-up", reference="order-42")
+        client.answer_embedded(held, SIGN_UP, end_user_address=ADDRESS)
+        assert issuer.forms[0]["reference"] == "order-42"
+        with pytest.raises(grantor.GrantorError):
+            client.answer_embedded(
+                an_attempt("sign-up", reference="another"), SIGN_UP, end_user_address=ADDRESS
+            )
+
+    @pytest.mark.parametrize("lost", ["network", "running", "gateway", "gateway-json"])
     def test_a_lost_answer_is_asked_for_again_with_the_same_request(self, issuer, client, lost):
         """The issuer knows the repeat by its `auth_session` and `reference`."""
         if lost == "network":
             issuer.answers.append(httpx.ReadTimeout("no answer"))
         elif lost == "running":
             issuer.says(503, {"error": "temporarily_unavailable"}, **{"Retry-After": "2"})
-        else:
+        elif lost == "gateway":
             issuer.answers.append(httpx.Response(502, text="<html>"))
+        else:
+            issuer.says(502, {"error": "bad gateway"})
         attempt = an_attempt("sign-up", reference="order-42")
         with pytest.raises(grantor.EmbeddedUnavailable) as refused:
             client.answer_embedded(attempt, PhoneCode(CODE), end_user_address=ADDRESS)
@@ -353,7 +368,42 @@ class TestARefusal:
         error = refused_with(issuer, client, status, {"error": code})
         assert type(error) is kind
         assert isinstance(error, grantor.ProtocolError)
-        assert (error.code, error.status, error.attempt, error.step) == (code, status, None, None)
+        assert (error.code, error.status, error.step) == (code, status, None)
+        # A limit, or a request nobody could read, is answered before the
+        # issuer looks at the attempt: what was sent still works.
+        untouched = code in ("invalid_request", "slow_down")
+        assert error.attempt == (an_attempt() if untouched else None)
+
+    def test_a_first_request_leaves_nothing_to_go_on_with(self, issuer, client):
+        issuer.answers.append(httpx.ReadTimeout("no answer"))
+        issuer.says(429, {"error": "slow_down"})
+        issuer.answers.append(httpx.Response(502, text="<html>"))
+        for _ in range(3):
+            with pytest.raises(grantor.EmbeddedError) as refused:
+                client.start_embedded("sign-in", LOGIN, end_user_address=ADDRESS)
+            assert refused.value.attempt is None
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            Credentials("ana@example.com", ""),
+            Credentials(" ", PASSWORD),
+            EmailCode("  "),
+            RecoveryPassword("", NEW),
+            FactorCode("totp", "12\ud800"),
+        ],
+    )
+    def test_a_field_left_blank_is_said_without_asking_the_issuer(self, issuer, client, answer):
+        with pytest.raises(grantor.EmbeddedInvalidRequest) as refused:
+            client.answer_embedded(an_attempt(), answer, end_user_address=ADDRESS)
+        assert issuer.forms == []
+        assert (refused.value.attempt, refused.value.status) == (an_attempt(), None)
+        assert refused.value.description
+
+    def test_a_password_of_spaces_is_a_password(self, issuer, client):
+        issuer.asks("factor")
+        client.answer_embedded(an_attempt(), Credentials("a@b.co", "   "), end_user_address=ADDRESS)
+        assert issuer.forms[0]["password"] == "   "
 
     def test_lets_the_person_try_again_with_the_new_session(self, issuer, client):
         error = refused_with(
@@ -472,47 +522,91 @@ class TestNothingIsPrinted:
         step = EmbeddedStep("new-password", an_attempt(), channel="email", phone_ending="21")
         assert "email" not in repr(step) and "21" not in repr(step)
 
-    @pytest.mark.parametrize("how", ["refused", "unreachable", "exchange", "address"])
+    @pytest.mark.parametrize("how", ["refused", "unreachable", "address", "blank", "not-text"])
     def test_by_a_traceback_with_its_locals(self, issuer, client, how):
-        """What an error reporter captures: every frame of the library, and
-        of anything the exception is chained to."""
-        attempt, answer = an_attempt(), NewPassword(PASSWORD, NEW)
-        address = "not-an-address" if how == "address" else ADDRESS
+        answer = NewPassword(PASSWORD, {"blank": "", "not-text": NEW + "\ud800"}.get(how, NEW))
         if how == "refused":
-            issuer.says(
-                400,
-                {
-                    "error": "access_denied",
-                    "auth_session": SECOND,
-                    "grantor_step": "password-change",
-                },
-            )
+            step = {"auth_session": SECOND, "grantor_step": "password-change"}
+            issuer.says(400, {"error": "access_denied", **step})
         else:
             issuer.answers.append(httpx.ConnectError(f"boom {NEW}"))
-        try:
-            if how == "exchange":
-                client._http = httpx.Client(transport=httpx.MockTransport(self._unreachable))
-                grantor.clear_caches()
-                client._http = httpx.Client(transport=httpx.MockTransport(issuer))
-                client.discovery()
-                client._http = httpx.Client(transport=httpx.MockTransport(self._unreachable))
-                client.finish_embedded(EmbeddedCode(ANSWERED, attempt))
-            else:
-                client.answer_embedded(attempt, answer, end_user_address=address)
-        except grantor.GrantorError as exc:
-            assert exc.__cause__ is None and exc.__context__ is None
-            # The first frame is this test, which holds what it typed.
-            shown = "".join(
-                traceback.TracebackException(
-                    type(exc), exc, exc.__traceback__.tb_next, capture_locals=True
-                ).format()
-            )
-        assert "self = " in shown or how == "address"
-        assert not [value for value in SECRETS if value in shown], shown
+        address = "not-an-address" if how == "address" else ADDRESS
+        nothing_shown(
+            lambda: client.answer_embedded(an_attempt(), answer, end_user_address=address)
+        )
 
-    @staticmethod
-    def _unreachable(request):
-        raise httpx.ConnectError("boom")
+    def test_by_an_issuer_that_has_no_such_endpoint(self, issuer, client):
+        del issuer.discovery["authorization_challenge_endpoint"]
+        nothing_shown(lambda: client.start_embedded("sign-in", LOGIN, end_user_address=ADDRESS))
+        nothing_shown(lambda: client.answer_embedded(an_attempt(), LOGIN, end_user_address=ADDRESS))
+
+    @pytest.mark.parametrize("how", ["unreachable", "refused", "bad-token", "bad-expiry"])
+    def test_by_an_exchange_that_fails(self, issuer, client, jwks, mint, how):
+        done = EmbeddedCode(ANSWERED, an_attempt())
+        issuer.token = {"access_token": "token-access-d4", "refresh_token": "token-refresh-e5"}
+        if how == "unreachable":
+            issuer.token = httpx.ConnectError("boom")
+        elif how == "refused":
+            issuer.token = httpx.Response(400, json={"error": "invalid_grant"})
+        elif how == "bad-token":
+            issuer.token["id_token"] = mint(nonce="somebody-elses")
+        else:
+            issuer.token["expires_in"] = "soon"
+            assert client.finish_embedded(done, jwks=jwks).tokens.expires_in is None
+            return
+        extra = () if how != "bad-token" else (issuer.token["id_token"],)
+        nothing_shown(lambda: client.finish_embedded(done, jwks=jwks), *extra)
+
+    @pytest.mark.parametrize("stored", [None, {}, "text", {"auth_session": FIRST}])
+    def test_by_a_stored_attempt_that_is_not_one(self, stored):
+        nothing_shown(lambda: EmbeddedAttempt.load(stored))
+
+    def test_by_a_call_that_is_given_up(self, issuer):
+        """`wait_for` chains the cancellation, whose frames held the form."""
+
+        async def never(request):
+            if request.url.path.endswith("openid-configuration"):
+                return httpx.Response(200, json=issuer.discovery)
+            await asyncio.sleep(60)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(never))
+        client = grantor.AsyncGrantorClient(
+            ISSUER, http=http, client_id=CLIENT_ID, client_secret=SECRET
+        )
+
+        async def give_up():
+            call = client.start_embedded("sign-in", LOGIN, end_user_address=ADDRESS)
+            await asyncio.wait_for(call, 0.05)
+
+        nothing_shown(lambda: asyncio.run(give_up()), kind=asyncio.TimeoutError, alone=False)
+
+    def test_by_any_other_exchange_of_the_library(self, issuer):
+        client = client_for(issuer, redirect_uri="https://app.example.com/cb")
+        issuer.token = httpx.ConnectError("boom")
+        for code in (ANSWERED, ANSWERED + "\ud800"):
+            with pytest.raises(grantor.ProtocolError) as failed:
+                client.exchange_code(code, code_verifier="v" * 43)
+            # The caller passed the code as text; the secret is ours to keep.
+            assert failed.value.__cause__ is None and failed.value.__context__ is None
+            assert ANSWERED not in str(failed.value)
+
+
+def nothing_shown(call, *more, kind=grantor.GrantorError, alone=True):
+    """What an error reporter captures: every frame of the library, and of
+    anything the exception is chained to."""
+    with pytest.raises(kind) as failed:
+        call()
+    exc = failed.value
+    if alone:
+        assert exc.__cause__ is None and exc.__context__ is None
+    # The first two frames are this function and the test's own call, which
+    # hold what was typed.
+    trace = exc.__traceback__.tb_next.tb_next
+    shown = "".join(
+        traceback.TracebackException(type(exc), exc, trace, capture_locals=True).format()
+    )
+    held = (*SECRETS, "token-access-d4", "token-refresh-e5", "v" * 43, *more)
+    assert not [value for value in held if value in shown], shown
 
 
 def test_the_async_client_does_the_same(issuer, jwks, mint):

@@ -98,6 +98,7 @@ from ._events import (
     SecurityEvent,
     SecurityEventError,
     async_verify_security_event,
+    check_security_event_type,
     verify_security_event,
 )
 from ._pkce import (
@@ -251,6 +252,7 @@ __all__ = [
     "SecurityEventError",
     "verify_security_event",
     "async_verify_security_event",
+    "check_security_event_type",
     # Errors, and the two envelopes they arrive in.
     "GrantorError",
     "DiscoveryError",

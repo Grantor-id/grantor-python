@@ -82,36 +82,53 @@ depends on it.
 ```python
 from grantor import (
     Credentials,
+    EmbeddedAttempt,
     EmbeddedCode,
-    EmbeddedDenied,
+    EmbeddedError,
     EmbeddedRedirectToWeb,
-    EmbeddedStep,
     FactorCode,
     GrantorClient,
 )
 
 client = GrantorClient(ISSUER, client_id=CLIENT_ID, client_secret=CLIENT_SECRET)
 
-try:
-    result = client.start_embedded(
-        "sign-in",
-        Credentials(email, password),
-        end_user_address=address_of_the_person,
-    )
-except EmbeddedRedirectToWeb:
-    ...  # only the hosted page can go on: start the ordinary sign-in
-except EmbeddedDenied:
-    ...  # say that it did not work, and nothing about why
 
-if isinstance(result, EmbeddedStep) and result.name == "factor":
-    session["grantor"] = result.attempt.dump()  # on the server, never in a cookie
-    # ... ask for the code, then, in the next request:
-    result = client.answer_embedded(
-        result.attempt, FactorCode("totp", code), end_user_address=address_of_the_person
+def password_page(session, address, email, password):
+    return go_on(
+        session,
+        lambda: client.start_embedded(
+            "sign-in", Credentials(email, password), end_user_address=address
+        ),
     )
 
-if isinstance(result, EmbeddedCode):
-    signed_in = client.finish_embedded(result)  # .tokens and the verified .claims
+
+def code_page(session, address, code):
+    attempt = EmbeddedAttempt.load(session.get("grantor"))
+    return go_on(
+        session,
+        lambda: client.answer_embedded(attempt, FactorCode("totp", code), end_user_address=address),
+    )
+
+
+def go_on(session, ask):
+    try:
+        result = ask()
+    except EmbeddedRedirectToWeb:
+        return start_the_ordinary_sign_in()
+    except EmbeddedError as exc:
+        keep(session, exc.attempt)
+        return show("That did not work.", start_again=exc.attempt is None)
+    if isinstance(result, EmbeddedCode):
+        signed_in = client.finish_embedded(result)
+        return log_in(signed_in.claims["sub"])
+    keep(session, result.attempt)
+    if result.name == "factor" and "totp" in result.factors:
+        return ask_for_the_code()
+    return start_the_ordinary_sign_in()
+
+
+def keep(session, attempt):  # on the server, never in a cookie
+    session["grantor"] = attempt.dump() if attempt else None
 ```
 
 Four rules:
@@ -119,13 +136,13 @@ Four rules:
 - **Send the person's own address**, from the connection or from a proxy you
   trust, never your server's. The issuer's limits count by it.
 - **Keep the newest `attempt`.** Every answer replaces it, a refusal included
-  (`exc.attempt`). `None` means the attempt is over.
+  (`exc.attempt`). `None` means the person starts again.
 - **Send anybody you cannot serve to the hosted page**: `EmbeddedRedirectToWeb`
   and any step you do not know.
 - **Never log what a person typed.** The objects here do not print it; your
   own request logging might.
 
-A sign-up has one more: when the last request gets no answer
+A sign-up needs a client with a secret, and has one more rule: when the last request gets no answer
 (`EmbeddedUnavailable`), repeat exactly that request with `exc.attempt`, within
 two minutes. The issuer answers for the same account and never makes a second.
 
@@ -151,9 +168,11 @@ def on_event(event):
         end_sessions_of(event.subject)
 ```
 
-The handler runs in a transaction and the event is accepted only once that has
-committed. The same event can arrive twice, and events can arrive out of
-order: keep `event.jti`, and order by `event.issued_at`. **An event informs and
+The handler runs in a transaction of the default database, and the event is
+accepted only once that has committed. The issuer waits 5 seconds, so hand
+anything slow to a task queue. The same event can arrive twice, and events can
+arrive out of order: keep `event.jti` in a unique column, and order by
+`event.issued_at`. **An event informs and
 never authorizes**: do not sign anybody in because one arrived. Without Django,
 `GrantorClient.verify_security_event(body)` does the checking.
 

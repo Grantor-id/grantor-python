@@ -10,14 +10,19 @@
 
 Register the address, and pick the events, on the application's page in the
 console. The handler is given a verified :class:`grantor.SecurityEvent` and
-runs inside a transaction: 202 is answered only once that has committed, and
-if the handler raises, nothing is kept and the issuer tries again.
+runs inside a transaction **of the default database**: 202 is answered only
+once that has committed, and if the handler raises, nothing it wrote there is
+kept and the issuer tries again. A handler that writes to another database
+opens its own transaction there.
+
+The issuer waits 5 seconds. Hand anything slow to a task queue.
 
 **An event informs, and never authorizes.** End sessions when an account is
 disabled; never sign anybody in because of an event.
 
 **The same event can arrive twice.** ``event.jti`` repeats on a retry, and this
-library ships no table, so the handler stores it beside what it does:
+library ships no table, so the handler stores it, in a unique column, beside
+what it does:
 
     def on_event(event):
         _, new = SeenEvent.objects.get_or_create(jti=event.jti)
@@ -27,7 +32,9 @@ library ships no table, so the handler stores it beside what it does:
 
 from __future__ import annotations
 
+import inspect
 import logging
+from typing import Any
 
 from django.core.exceptions import ImproperlyConfigured, RequestDataTooBig
 from django.db import transaction
@@ -39,6 +46,7 @@ from grantor import (
     DiscoveryError,
     SecurityEvent,
     SecurityEventError,
+    check_security_event_type,
     discover,
     verify_security_event,
 )
@@ -59,6 +67,21 @@ def _refuse(err: str, description: str) -> JsonResponse:
     return JsonResponse({"err": err, "description": description}, status=400)
 
 
+def _public(view: Any) -> Any:
+    """Django 5.1's ``LoginRequiredMiddleware`` would send the issuer to a
+    login page. The signature is what authenticates here."""
+    view.login_required = False
+    return view
+
+
+def _declared_length(request: HttpRequest) -> int:
+    try:
+        return int(request.META.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        return 0
+
+
+@_public
 @csrf_exempt
 @require_POST
 def receive(request: HttpRequest) -> HttpResponse:
@@ -73,16 +96,18 @@ def receive(request: HttpRequest) -> HttpResponse:
     if request.content_type != CONTENT_TYPE:
         return _refuse("invalid_request", f"send the event as {CONTENT_TYPE}")
     try:
-        body = request.body
+        body = request.body if _declared_length(request) <= MAX_BYTES else b""
         raw = body.decode("ascii").strip() if len(body) <= MAX_BYTES else ""
     except (RequestDataTooBig, UnicodeDecodeError):
         raw = ""
     if not raw:
         return _refuse("invalid_request", "the body is not a security event")
 
-    http = conf.http_client()
-    ttl = conf.get("GRANTOR_JWKS_CACHE_SECONDS")
     try:
+        # Before anything is asked of the issuer.
+        check_security_event_type(raw)
+        http = conf.http_client()
+        ttl = conf.get("GRANTOR_JWKS_CACHE_SECONDS")
         event: SecurityEvent = verify_security_event(
             raw,
             discovery=discover(conf.issuer(), client=http, ttl=ttl),
@@ -99,5 +124,9 @@ def receive(request: HttpRequest) -> HttpResponse:
         return HttpResponse(status=503)
 
     with transaction.atomic():
-        handler(event)
+        if inspect.isawaitable(outcome := handler(event)):
+            # It has not run. A 202 now would lose the event.
+            if inspect.iscoroutine(outcome):
+                outcome.close()
+            raise ImproperlyConfigured("GRANTOR_EVENT_HANDLER must not be async")
     return HttpResponse(status=202)

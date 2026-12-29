@@ -37,8 +37,11 @@ works as before against any issuer.
 - **An unreachable issuer no longer chains the HTTP library's exception.**
   `ProtocolError("issuer unreachable: ConnectError")` still names it, but
   `__cause__` is now `None`: the frames of the original hold the form that
-  was being sent, client secret and code included, and an error reporter
-  that captures locals would have kept them.
+  was being sent, client secret included, and an error reporter
+  that captures locals would have kept them. The same holds for a call that is
+  cancelled.
+- A token response whose `expires_in` is not a number answers
+  `expires_in=None` instead of raising `ValueError`.
 - `grantor-django` requires `grantor>=0.3.0`.
 
 ## 0.2.0 · 2026-12-21

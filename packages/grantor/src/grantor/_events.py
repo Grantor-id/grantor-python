@@ -34,6 +34,7 @@ __all__ = [
     "SecurityEventError",
     "verify_security_event",
     "async_verify_security_event",
+    "check_security_event_type",
 ]
 
 _CAEP = "https://schemas.openid.net/secevent/caep/event-type/"
@@ -92,7 +93,9 @@ class SecurityEvent:
     claims: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
 
-def _check_type(raw: str) -> None:
+def check_security_event_type(raw: str) -> None:
+    """Refuse what does not even say it is an event. Reads the header alone,
+    so it costs no request to the issuer."""
     try:
         typ = jwt.get_unverified_header(raw).get("typ")
     except jwt.PyJWTError:
@@ -108,8 +111,12 @@ def _refused(exc: TokenError) -> SecurityEventError:
         err = "invalid_audience"
     elif isinstance(cause, jwt.InvalidIssuerError):
         err = "invalid_issuer"
-    elif isinstance(cause, (jwt.InvalidSignatureError, jwt.ImmatureSignatureError)):
-        # The second is a clock behind the issuer's: a retry can succeed.
+    elif isinstance(
+        cause,
+        (jwt.InvalidSignatureError, jwt.ImmatureSignatureError, jwt.InvalidAlgorithmError),
+    ):
+        # A clock behind the issuer's, or a discovery document read before the
+        # issuer changed its algorithm: a retry can succeed.
         err = "authentication_failed"
     else:
         err = "invalid_request"
@@ -181,7 +188,7 @@ def verify_security_event(
     the issuer, the audience and that ``jti`` is there. **Whether you have
     handled that ``jti`` before is yours to check**: only you have a database.
     """
-    _check_type(raw)
+    check_security_event_type(raw)
     cache = jwks or _cache_for(discovery.jwks_uri, jwks_ttl)
     try:
         key = cache.signing_key(raw, client=client)
@@ -201,7 +208,7 @@ async def async_verify_security_event(
     jwks_ttl: float = DEFAULT_JWKS_TTL_SECONDS,
 ) -> SecurityEvent:
     """:func:`verify_security_event`, without blocking the event loop."""
-    _check_type(raw)
+    check_security_event_type(raw)
     cache = jwks or _cache_for(discovery.jwks_uri, jwks_ttl)
     try:
         key = await cache.async_signing_key(raw, client=client)
