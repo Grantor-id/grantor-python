@@ -7,6 +7,7 @@ URI is derived from the URLconf instead.
 
 from django.http import HttpResponse
 from django.urls import include, path
+from grantor_django.events import receive
 
 from djangoproject import api
 from djangoproject.adminsite import site as admin_site
@@ -18,5 +19,6 @@ urlpatterns = [
     path("api/whoami", api.WhoAmI.as_view(), name="whoami"),
     path("api/things", api.Things.as_view(), name="things"),
     path("api/admin-only", api.AdminOnly.as_view(), name="admin-only"),
+    path("grantor/events", receive),
     path("admin/", admin_site.urls),
 ]

@@ -6,6 +6,44 @@ after a release is a list of commits.
 Both packages move in lockstep through `0.x` and share one entry per
 release; they decouple at `1.0.0`.
 
+## 0.3.0 · 2026-12-29
+
+Needs an issuer that serves `authorization_challenge_endpoint` for the first
+entry, and one that sends security events for the second. Everything else
+works as before against any issuer.
+
+### Added
+
+- **Sign-in on your application's own screens.** `start_embedded`,
+  `answer_embedded` and `finish_embedded`, on both clients, drive
+  `POST /oauth/authorize-challenge`
+  (`draft-ietf-oauth-first-party-apps`): sign-in, sign-up, password
+  recovery, proving an address, changing a password and changing a phone.
+  Steps, answers and refusals are typed, and PKCE and the ID token's nonce
+  are handled. **The hosted page is still the default**; the README says
+  when each is right. `end_user_address`, the address of the person's own
+  device, has no default, so a server cannot forget it (AUTH-644).
+- **Security events.** `verify_security_event` checks the type, signature,
+  issuer, audience and `jti` of an event the issuer posted, and
+  `grantor_django.events.receive` is the view that takes it and calls
+  `GRANTOR_EVENT_HANDLER` (AUTH-644).
+- `exchange_code_request` accepts `redirect_uri=None`, for the code of an
+  embedded flow, which has none.
+
+### Changed
+
+- `authorization_challenge_endpoint`, when the discovery document has one,
+  must share the issuer's origin, like the other endpoints a server calls.
+- **An unreachable issuer no longer chains the HTTP library's exception.**
+  `ProtocolError("issuer unreachable: ConnectError")` still names it, but
+  `__cause__` is now `None`: the frames of the original hold the form that
+  was being sent, client secret included, and an error reporter
+  that captures locals would have kept them. The same holds for a call that is
+  cancelled.
+- A token response whose `expires_in` is not a number answers
+  `expires_in=None` instead of raising `ValueError`.
+- `grantor-django` requires `grantor>=0.3.0`.
+
 ## 0.2.0 · 2026-12-21
 
 **Breaking: provisioning now requires `email_verified` to be `true`.** A

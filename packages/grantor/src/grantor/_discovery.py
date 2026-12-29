@@ -144,7 +144,14 @@ class DiscoveryDocument:
 # are trusted, so each must live on the configured issuer's own origin. The
 # browser-facing endpoints (authorization, end session) are not bound here:
 # a browser is sent there, and nothing secret travels with it.
-_SERVER_SIDE = ("token_endpoint", "jwks_uri", "userinfo_endpoint", "revocation_endpoint")
+_SERVER_SIDE = (
+    "token_endpoint",
+    "jwks_uri",
+    "userinfo_endpoint",
+    "revocation_endpoint",
+    # The passwords of an embedded sign-in go here.
+    "authorization_challenge_endpoint",
+)
 
 
 def _origin(url: str) -> tuple[str, str, int | None]:

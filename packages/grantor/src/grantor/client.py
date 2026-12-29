@@ -16,7 +16,21 @@ from typing import Any
 import httpx
 
 from ._discovery import HTTP_TIMEOUT_SECONDS, DiscoveryDocument, async_discover, discover
+from ._embedded import (
+    SIGN_IN,
+    EmbeddedAnswer,
+    EmbeddedAttempt,
+    EmbeddedCode,
+    EmbeddedError,
+    EmbeddedResult,
+    _seconds,
+    embedded_answer_request,
+    embedded_start_request,
+    embedded_unreachable,
+    read_embedded_response,
+)
 from ._errors import GrantorError, ProtocolError, parse_error
+from ._events import SecurityEvent, async_verify_security_event, verify_security_event
 from ._pkce import PkcePair, generate_nonce, generate_pkce, generate_state
 from ._requests import (
     ClientAuth,
@@ -41,6 +55,7 @@ from ._tokens import (
 
 __all__ = [
     "AuthorizationRequest",
+    "EmbeddedSignIn",
     "TokenResponse",
     "GrantorClient",
     "AsyncGrantorClient",
@@ -111,16 +126,24 @@ class TokenResponse:
         access_token = payload.get("access_token")
         if not isinstance(access_token, str) or not access_token:
             raise ProtocolError("token response carried no access token")
-        expires_in = payload.get("expires_in")
         return cls(
             access_token=access_token,
             token_type=str(payload.get("token_type") or "Bearer"),
-            expires_in=int(expires_in) if isinstance(expires_in, (int, float, str)) else None,
+            expires_in=_seconds(payload.get("expires_in")),
             refresh_token=payload.get("refresh_token"),
             id_token=payload.get("id_token"),
             scope=payload.get("scope"),
             raw=dict(payload),
         )
+
+
+@dataclass(frozen=True)
+class EmbeddedSignIn:
+    """The end of an embedded flow: the tokens, and the verified claims of
+    the ID token (``None`` when ``openid`` was not asked for)."""
+
+    tokens: TokenResponse
+    claims: dict[str, Any] | None = field(default=None, repr=False)
 
 
 def _auth_for(client_id: str, client_secret: str | None, method: str) -> ClientAuth:
@@ -129,6 +152,13 @@ def _auth_for(client_id: str, client_secret: str | None, method: str) -> ClientA
     if method == "client_secret_post":
         return client_secret_post(client_id, client_secret)
     return client_secret_basic(client_id, client_secret)
+
+
+def _without_frames(exc: BaseException) -> BaseException:
+    """The same exception with nothing of where it came from, because those
+    frames hold secrets."""
+    exc.__cause__ = exc.__context__ = None
+    return exc.with_traceback(None)
 
 
 def _json_or_refuse(response: httpx.Response) -> Mapping[str, Any]:
@@ -263,7 +293,16 @@ class GrantorClient(_Base):
             with httpx.Client(timeout=self.timeout, follow_redirects=False) as owned:
                 return call(owned)
         except httpx.HTTPError as exc:
-            raise ProtocolError(f"issuer unreachable: {type(exc).__name__}") from exc
+            failure = f"issuer unreachable: {type(exc).__name__}"
+        except UnicodeError:
+            # Its arguments hold the whole text that could not be encoded.
+            failure = "the request cannot be encoded"
+        except BaseException as exc:
+            # A cancelled call, which `wait_for` chains, or a closed client.
+            raise _without_frames(exc) from None
+        # Outside the handler: the HTTP library's frames hold the form, and
+        # a chained exception would carry them to an error reporter.
+        raise ProtocolError(failure)
 
     def exchange_code(
         self,
@@ -364,6 +403,114 @@ class GrantorClient(_Base):
             state=state,
         )
 
+    # --- sign-in on the application's own screens -------------------------------
+
+    def start_embedded(
+        self,
+        flow: str = SIGN_IN,
+        answer: EmbeddedAnswer | None = None,
+        *,
+        end_user_address: str | None,
+        scope: str | Iterable[str] | None = None,
+        resource: str | None = None,
+        acr_values: str | None = None,
+        max_age: int | None = None,
+        pkce: PkcePair | None = None,
+    ) -> EmbeddedResult:
+        """Begin an embedded flow. **Prefer the hosted page**: here your
+        server sees the password.
+
+        ``end_user_address`` is the IP address of the person's own device,
+        read from the connection or from a proxy you trust. It has no
+        default so that a server cannot forget it. A client with no secret
+        passes ``None``.
+
+        Answers the next step, a code, or raises :class:`EmbeddedError`.
+        """
+        attempt, request = embedded_start_request(
+            self.discovery(),
+            auth=self._auth,
+            end_user_address=end_user_address,
+            flow=flow,
+            answer=answer,
+            scope=scope if scope is not None else self.scope,
+            resource=resource if resource is not None else self.resource,
+            acr_values=acr_values,
+            max_age=max_age,
+            pkce=pkce,
+        )
+        return self._embedded(attempt, request)
+
+    def answer_embedded(
+        self,
+        attempt: EmbeddedAttempt,
+        answer: EmbeddedAnswer,
+        *,
+        end_user_address: str | None,
+    ) -> EmbeddedResult:
+        """Send what the person answered to the last step."""
+        attempt, request = embedded_answer_request(
+            self.discovery(),
+            auth=self._auth,
+            attempt=attempt,
+            answer=answer,
+            end_user_address=end_user_address,
+        )
+        return self._embedded(attempt, request)
+
+    def _embedded(self, attempt: EmbeddedAttempt, request: TokenRequest) -> EmbeddedResult:
+        response = None
+        try:
+            response = self._send(request)
+        except ProtocolError:
+            # Raised below, outside this handler: the HTTP library's own
+            # frames hold the form, and a chained exception carries them.
+            pass
+        if response is None:
+            raise embedded_unreachable(attempt)
+        outcome = read_embedded_response(response, attempt)
+        if isinstance(outcome, EmbeddedError):
+            raise outcome
+        return outcome
+
+    def finish_embedded(
+        self, done: EmbeddedCode, *, jwks: JwksCache | None = None
+    ) -> EmbeddedSignIn:
+        """Exchange the code of a finished flow and verify its ID token.
+
+        Never queue this, and never call it twice for one code.
+        """
+        try:
+            return self._finish_embedded(done, jwks)
+        except BaseException as exc:
+            # The frames below hold the tokens as text.
+            raise _without_frames(exc) from None
+
+    def _finish_embedded(self, done: EmbeddedCode, jwks: JwksCache | None) -> EmbeddedSignIn:
+        request = exchange_code_request(
+            self.discovery(),
+            auth=self._auth,
+            code=done.code,
+            redirect_uri=None,
+            code_verifier=done.attempt.code_verifier,
+            resource=done.attempt.resource or None,
+        )
+        tokens = TokenResponse.from_payload(_json_or_refuse(self._send(request)))
+        if tokens.id_token is None:
+            return EmbeddedSignIn(tokens=tokens, claims=None)
+        claims = self.verify_id_token(tokens.id_token, nonce=done.attempt.nonce, jwks=jwks)
+        return EmbeddedSignIn(tokens=tokens, claims=claims)
+
+    def verify_security_event(self, raw: str, *, jwks: JwksCache | None = None) -> SecurityEvent:
+        """Verify an event the issuer posted to this client."""
+        return verify_security_event(
+            raw,
+            discovery=self.discovery(),
+            audience=self.client_id,
+            jwks=jwks,
+            client=self._http,
+        )
+
 
 class AsyncGrantorClient(_Base):
     """The asynchronous client. Same surface, nothing blocking."""
@@ -425,7 +572,16 @@ class AsyncGrantorClient(_Base):
             async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as owned:
                 return await call(owned)
         except httpx.HTTPError as exc:
-            raise ProtocolError(f"issuer unreachable: {type(exc).__name__}") from exc
+            failure = f"issuer unreachable: {type(exc).__name__}"
+        except UnicodeError:
+            # Its arguments hold the whole text that could not be encoded.
+            failure = "the request cannot be encoded"
+        except BaseException as exc:
+            # A cancelled call, which `wait_for` chains, or a closed client.
+            raise _without_frames(exc) from None
+        # Outside the handler: the HTTP library's frames hold the form, and
+        # a chained exception would carry them to an error reporter.
+        raise ProtocolError(failure)
 
     async def exchange_code(
         self,
@@ -512,4 +668,114 @@ class AsyncGrantorClient(_Base):
             id_token_hint=id_token_hint,
             post_logout_redirect_uri=post_logout_redirect_uri,
             state=state,
+        )
+
+    # --- sign-in on the application's own screens -------------------------------
+
+    async def start_embedded(
+        self,
+        flow: str = SIGN_IN,
+        answer: EmbeddedAnswer | None = None,
+        *,
+        end_user_address: str | None,
+        scope: str | Iterable[str] | None = None,
+        resource: str | None = None,
+        acr_values: str | None = None,
+        max_age: int | None = None,
+        pkce: PkcePair | None = None,
+    ) -> EmbeddedResult:
+        """Begin an embedded flow. **Prefer the hosted page**: here your
+        server sees the password.
+
+        ``end_user_address`` is the IP address of the person's own device,
+        read from the connection or from a proxy you trust. It has no
+        default so that a server cannot forget it. A client with no secret
+        passes ``None``.
+
+        Answers the next step, a code, or raises :class:`EmbeddedError`.
+        """
+        attempt, request = embedded_start_request(
+            await self.discovery(),
+            auth=self._auth,
+            end_user_address=end_user_address,
+            flow=flow,
+            answer=answer,
+            scope=scope if scope is not None else self.scope,
+            resource=resource if resource is not None else self.resource,
+            acr_values=acr_values,
+            max_age=max_age,
+            pkce=pkce,
+        )
+        return await self._embedded(attempt, request)
+
+    async def answer_embedded(
+        self,
+        attempt: EmbeddedAttempt,
+        answer: EmbeddedAnswer,
+        *,
+        end_user_address: str | None,
+    ) -> EmbeddedResult:
+        """Send what the person answered to the last step."""
+        attempt, request = embedded_answer_request(
+            await self.discovery(),
+            auth=self._auth,
+            attempt=attempt,
+            answer=answer,
+            end_user_address=end_user_address,
+        )
+        return await self._embedded(attempt, request)
+
+    async def _embedded(self, attempt: EmbeddedAttempt, request: TokenRequest) -> EmbeddedResult:
+        response = None
+        try:
+            response = await self._send(request)
+        except ProtocolError:
+            # Raised below, outside this handler: the HTTP library's own
+            # frames hold the form, and a chained exception carries them.
+            pass
+        if response is None:
+            raise embedded_unreachable(attempt)
+        outcome = read_embedded_response(response, attempt)
+        if isinstance(outcome, EmbeddedError):
+            raise outcome
+        return outcome
+
+    async def finish_embedded(
+        self, done: EmbeddedCode, *, jwks: JwksCache | None = None
+    ) -> EmbeddedSignIn:
+        """Exchange the code of a finished flow and verify its ID token.
+
+        Never queue this, and never call it twice for one code.
+        """
+        try:
+            return await self._finish_embedded(done, jwks)
+        except BaseException as exc:
+            # The frames below hold the tokens as text.
+            raise _without_frames(exc) from None
+
+    async def _finish_embedded(self, done: EmbeddedCode, jwks: JwksCache | None) -> EmbeddedSignIn:
+        request = exchange_code_request(
+            await self.discovery(),
+            auth=self._auth,
+            code=done.code,
+            redirect_uri=None,
+            code_verifier=done.attempt.code_verifier,
+            resource=done.attempt.resource or None,
+        )
+        tokens = TokenResponse.from_payload(_json_or_refuse(await self._send(request)))
+        if tokens.id_token is None:
+            return EmbeddedSignIn(tokens=tokens, claims=None)
+        claims = await self.verify_id_token(tokens.id_token, nonce=done.attempt.nonce, jwks=jwks)
+        return EmbeddedSignIn(tokens=tokens, claims=claims)
+
+    async def verify_security_event(
+        self, raw: str, *, jwks: JwksCache | None = None
+    ) -> SecurityEvent:
+        """Verify an event the issuer posted to this client."""
+        return await async_verify_security_event(
+            raw,
+            discovery=await self.discovery(),
+            audience=self.client_id,
+            jwks=jwks,
+            client=self._http,
         )
