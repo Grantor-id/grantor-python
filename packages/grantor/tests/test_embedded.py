@@ -389,6 +389,8 @@ class TestARefusal:
             Credentials("ana@example.com", ""),
             Credentials(" ", PASSWORD),
             EmailCode("  "),
+            EmailCode(None),
+            Credentials("ana@example.com", None),
             RecoveryPassword("", NEW),
             FactorCode("totp", "12\ud800"),
         ],
@@ -579,6 +581,22 @@ class TestNothingIsPrinted:
             await asyncio.wait_for(call, 0.05)
 
         nothing_shown(lambda: asyncio.run(give_up()), kind=asyncio.TimeoutError, alone=False)
+
+    def test_by_an_error_nobody_expected(self, issuer, client, mint):
+        client.discovery()
+        done = EmbeddedCode(ANSWERED, an_attempt())
+        raw = issuer.token["id_token"] = mint(nonce="n")
+
+        class Broken:
+            def signing_key(self, raw, *, client=None):
+                raise RuntimeError("no")
+
+        nothing_shown(lambda: client.finish_embedded(done, jwks=Broken()), raw, kind=RuntimeError)
+        client._http.close()
+        nothing_shown(
+            lambda: client.answer_embedded(an_attempt(), LOGIN, end_user_address=ADDRESS),
+            kind=RuntimeError,
+        )
 
     def test_by_any_other_exchange_of_the_library(self, issuer):
         client = client_for(issuer, redirect_uri="https://app.example.com/cb")

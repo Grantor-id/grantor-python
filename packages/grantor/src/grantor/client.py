@@ -298,9 +298,7 @@ class GrantorClient(_Base):
             # Its arguments hold the whole text that could not be encoded.
             failure = "the request cannot be encoded"
         except BaseException as exc:
-            if isinstance(exc, Exception):
-                raise
-            # A cancelled call, above all: `wait_for` chains it.
+            # A cancelled call, which `wait_for` chains, or a closed client.
             raise _without_frames(exc) from None
         # Outside the handler: the HTTP library's frames hold the form, and
         # a chained exception would carry them to an error reporter.
@@ -484,10 +482,9 @@ class GrantorClient(_Base):
         """
         try:
             return self._finish_embedded(done, jwks)
-        except GrantorError as exc:
-            refused = _without_frames(exc)
-        # Outside the handler: the frames below hold the tokens as text.
-        raise refused
+        except BaseException as exc:
+            # The frames below hold the tokens as text.
+            raise _without_frames(exc) from None
 
     def _finish_embedded(self, done: EmbeddedCode, jwks: JwksCache | None) -> EmbeddedSignIn:
         request = exchange_code_request(
@@ -580,9 +577,7 @@ class AsyncGrantorClient(_Base):
             # Its arguments hold the whole text that could not be encoded.
             failure = "the request cannot be encoded"
         except BaseException as exc:
-            if isinstance(exc, Exception):
-                raise
-            # A cancelled call, above all: `wait_for` chains it.
+            # A cancelled call, which `wait_for` chains, or a closed client.
             raise _without_frames(exc) from None
         # Outside the handler: the HTTP library's frames hold the form, and
         # a chained exception would carry them to an error reporter.
@@ -754,10 +749,9 @@ class AsyncGrantorClient(_Base):
         """
         try:
             return await self._finish_embedded(done, jwks)
-        except GrantorError as exc:
-            refused = _without_frames(exc)
-        # Outside the handler: the frames below hold the tokens as text.
-        raise refused
+        except BaseException as exc:
+            # The frames below hold the tokens as text.
+            raise _without_frames(exc) from None
 
     async def _finish_embedded(self, done: EmbeddedCode, jwks: JwksCache | None) -> EmbeddedSignIn:
         request = exchange_code_request(

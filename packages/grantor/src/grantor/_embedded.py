@@ -485,6 +485,9 @@ def _unusable(answer: EmbeddedAnswer) -> str:
     another: a code left empty asks for a new code. A lone surrogate, which
     JSON can carry, cannot be encoded."""
     for name, value in answer.params().items():
+        # A form field that never came, most often.
+        if not isinstance(value, str):
+            return f"{name} is missing"
         # A password may be made of anything, spaces included.
         if not (value if name.endswith("password") else value.strip()):
             return f"{name} is blank"

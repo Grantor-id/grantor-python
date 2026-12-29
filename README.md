@@ -103,7 +103,9 @@ def password_page(session, address, email, password):
 
 
 def code_page(session, address, code):
-    attempt = EmbeddedAttempt.load(session.get("grantor"))
+    if not session.get("grantor"):
+        return show("Start again.", start_again=True)
+    attempt = EmbeddedAttempt.load(session["grantor"])
     return go_on(
         session,
         lambda: client.answer_embedded(attempt, FactorCode("totp", code), end_user_address=address),
