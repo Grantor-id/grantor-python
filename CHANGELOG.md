@@ -6,7 +6,7 @@ after a release is a list of commits.
 Both packages move in lockstep through `0.x` and share one entry per
 release; they decouple at `1.0.0`.
 
-## 0.3.0 · unreleased
+## 0.3.0 · 2026-12-29
 
 Needs an issuer that serves `authorization_challenge_endpoint` for the first
 entry, and one that sends security events for the second. Everything else
