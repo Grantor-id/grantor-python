@@ -72,6 +72,8 @@ from ._embedded import (
     PhoneCode,
     PhoneNumber,
     RecoveryAddress,
+    RecoveryCode,
+    RecoveryNewPassword,
     RecoveryPassword,
     Resend,
     SendPhoneCode,
@@ -149,7 +151,7 @@ from .client import (
     TokenResponse,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "__version__",
@@ -225,6 +227,8 @@ __all__ = [
     "EmailCode",
     "NewPassword",
     "RecoveryAddress",
+    "RecoveryCode",
+    "RecoveryNewPassword",
     "RecoveryPassword",
     "Resend",
     "Skip",

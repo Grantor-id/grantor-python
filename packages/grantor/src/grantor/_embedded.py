@@ -47,6 +47,8 @@ __all__ = [
     "EmailCode",
     "NewPassword",
     "RecoveryAddress",
+    "RecoveryCode",
+    "RecoveryNewPassword",
     "RecoveryPassword",
     "Resend",
     "Skip",
@@ -263,7 +265,8 @@ class NewPassword(EmbeddedAnswer):
 @dataclass(frozen=True, repr=False)
 class RecoveryAddress(EmbeddedAnswer):
     """Answers ``username``: whose password is being recovered. Sent again
-    at ``new-password``, it corrects the address."""
+    at ``recovery-code`` or ``new-password``, it corrects the address, and a
+    code already accepted no longer counts."""
 
     opens = (RECOVERY,)
     email: str
@@ -273,8 +276,42 @@ class RecoveryAddress(EmbeddedAnswer):
 
 
 @dataclass(frozen=True, repr=False)
+class RecoveryCode(EmbeddedAnswer):
+    """Answers ``recovery-code``: the code alone, checked before the new
+    password is asked for. The next step is ``new-password``.
+
+    This is the code the issuer just sent, not the ``recovery-code`` kind of
+    a second factor, which is :class:`FactorCode`."""
+
+    code: str
+
+    def params(self) -> dict[str, str]:
+        return {"code": self.code}
+
+
+@dataclass(frozen=True, repr=False)
+class RecoveryNewPassword(EmbeddedAnswer):
+    """Answers ``new-password``, once the code was accepted: the new password
+    alone. After a refused one (``password_errors``), send another the same
+    way, with no other code.
+
+    :class:`EmbeddedDenied` here means that what the code earned has ended.
+    Its ``step`` is ``recovery-code``: offer :class:`Resend`."""
+
+    new_password: str
+
+    def params(self) -> dict[str, str]:
+        return {"new_password": self.new_password}
+
+
+@dataclass(frozen=True, repr=False)
 class RecoveryPassword(EmbeddedAnswer):
-    """Answers ``new-password``: the code and the new password, together."""
+    """Answers ``recovery-code`` on one screen: the code and the new password,
+    together. If only the password is refused, the step is ``new-password``
+    and :class:`RecoveryNewPassword` goes on.
+
+    It is also the only answer to an issuer that has no ``recovery-code`` step
+    and goes from ``username`` straight to ``new-password``."""
 
     code: str
     new_password: str
@@ -314,9 +351,10 @@ class EmbeddedStep:
     """The issuer wants one more thing from the person.
 
     ``name`` is ``password``, ``factor``, ``sign-up``, ``phone-code``,
-    ``email-code``, ``password-change``, ``username``, ``new-password``,
-    ``phone-number`` or ``phone-verify``. Send anybody you cannot serve to
-    the hosted page: a newer issuer may name a step this list lacks.
+    ``email-code``, ``password-change``, ``username``, ``recovery-code``,
+    ``new-password``, ``phone-number`` or ``phone-verify``. Send anybody you
+    cannot serve to the hosted page: a newer issuer may name a step this list
+    lacks.
     """
 
     name: str
@@ -324,9 +362,10 @@ class EmbeddedStep:
     #: At ``factor``: ``totp``, ``recovery-code``, ``email``.
     factors: tuple[str, ...] = ()
     #: Seconds until another code may be asked for, and until this one dies.
+    #: At ``new-password``, ``expires_in`` is the time left to choose one.
     resend_after: int | None = None
     expires_in: int | None = None
-    #: At ``new-password``, for a confidential client: ``whatsapp`` or
+    #: At ``recovery-code``, for a confidential client: ``whatsapp`` or
     #: ``email``. **Never repeat it to the person**: it can say whether an
     #: address has an account. Out of the ``repr`` for the same reason.
     channel: str = field(default="", repr=False)

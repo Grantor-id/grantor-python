@@ -6,6 +6,29 @@ after a release is a list of commits.
 Both packages move in lockstep through `0.x` and share one entry per
 release; they decouple at `1.0.0`.
 
+## 0.3.1 · 2026-12-29
+
+### Added
+
+- **Password recovery with the code checked first.** An issuer that has the
+  `recovery-code` step asks for the code there, and for the new password only
+  once the code is accepted (AUTH-658). Which answer to send, by step:
+  - at `recovery-code`, `RecoveryCode(code)`: the code alone. The next step is
+    `new-password`;
+  - at `new-password`, `RecoveryNewPassword(new_password)`: the new password
+    alone. A refused one can be followed by another, with no other code;
+  - at `recovery-code`, `RecoveryPassword(code, new_password)` still sends
+    both together, for an application that asks for them on one screen.
+
+  An issuer without that step goes from `username` straight to `new-password`
+  and takes only `RecoveryPassword` there, as with 0.3.0. **A screen chosen by
+  the step's name needs one for `recovery-code`** before the issuer gains it.
+
+### Changed
+
+- `grantor-django` requires `grantor>=0.3.1`. The adapter itself is unchanged;
+  it moves in lockstep.
+
 ## 0.3.0 · 2026-12-29
 
 Needs an issuer that serves `authorization_challenge_endpoint` for the first
