@@ -6,7 +6,7 @@ after a release is a list of commits.
 Both packages move in lockstep through `0.x` and share one entry per
 release; they decouple at `1.0.0`.
 
-## 0.3.1 · 2026-12-29
+## 0.3.1 · 2026-12-30
 
 ### Added
 
