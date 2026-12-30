@@ -148,6 +148,19 @@ A sign-up needs a client with a secret, and has one more rule: when the last req
 (`EmbeddedUnavailable`), repeat exactly that request with `exc.attempt`, within
 two minutes. The issuer answers for the same account and never makes a second.
 
+A password recovery takes three answers, one for each step, and signs nobody
+in:
+
+| Step | Answer |
+|---|---|
+| `username` | `RecoveryAddress(email)` |
+| `recovery-code` | `RecoveryCode(code)`, or `Resend()` |
+| `new-password` | `RecoveryNewPassword(new_password)` |
+
+To ask for the code and the password on one screen, answer `recovery-code`
+with `RecoveryPassword(code, new_password)`. An issuer that has no
+`recovery-code` step takes that same answer at `new-password`.
+
 ## Security events
 
 The issuer can tell your server when an account is disabled, a password

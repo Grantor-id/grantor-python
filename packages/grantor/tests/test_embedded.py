@@ -26,6 +26,8 @@ from grantor import (
     PhoneCode,
     PhoneNumber,
     RecoveryAddress,
+    RecoveryCode,
+    RecoveryNewPassword,
     RecoveryPassword,
     Resend,
     SendPhoneCode,
@@ -242,6 +244,8 @@ class TestALaterRequest:
             (EmailCode(CODE), {"code": CODE}),
             (NewPassword(PASSWORD, NEW), {"password": PASSWORD, "new_password": NEW}),
             (RecoveryAddress("a@b.co"), {"username": "a@b.co"}),
+            (RecoveryCode(CODE), {"code": CODE}),
+            (RecoveryNewPassword(NEW), {"new_password": NEW}),
             (RecoveryPassword(CODE, NEW), {"code": CODE, "new_password": NEW}),
             (Resend(), {"action": "resend"}),
             (Skip(), {"action": "skip"}),
@@ -259,7 +263,7 @@ class TestALaterRequest:
         }
 
     def test_what_the_step_needs_is_typed(self, issuer, client):
-        issuer.asks("new-password", resend_after=60, expires_in=600, channel="whatsapp")
+        issuer.asks("recovery-code", resend_after=60, expires_in=600, channel="whatsapp")
         step = client.answer_embedded(an_attempt(), Resend(), end_user_address=ADDRESS)
         assert (step.resend_after, step.expires_in, step.channel) == (60, 600, "whatsapp")
         issuer.asks("phone-verify", phone_ending="21")
@@ -350,6 +354,52 @@ class TestSignUp:
         assert refused_with(issuer, client, 503, body).attempt is None
 
 
+class TestRecovery:
+    """The code is checked before the new password is asked for."""
+
+    def test_step_by_step(self, issuer, client):
+        def answer(attempt, given):
+            return client.answer_embedded(attempt, given, end_user_address=ADDRESS)
+
+        issuer.asks("recovery-code", session="s1", resend_after=60, expires_in=600)
+        step = client.start_embedded(
+            "recovery", RecoveryAddress("a@b.co"), end_user_address=ADDRESS
+        )
+        assert step.name == "recovery-code"
+
+        refusal = {"error": "access_denied", "grantor_step": "recovery-code"}
+        issuer.says(400, {**refusal, "auth_session": "s2"})
+        with pytest.raises(grantor.EmbeddedDenied) as wrong:
+            answer(step.attempt, RecoveryCode("000000"))
+        assert wrong.value.step.name == "recovery-code"
+
+        issuer.asks("new-password", session="s3", expires_in=900)
+        step = answer(wrong.value.attempt, RecoveryCode(CODE))
+        assert (step.name, step.expires_in, step.resend_after) == ("new-password", 900, None)
+
+        weak = {"error": "invalid_request", "grantor_step": "new-password"}
+        rules = [{"code": "password_too_short", "params": {"min_length": 12}}]
+        issuer.says(400, {**weak, "auth_session": "s4", "password_errors": rules})
+        with pytest.raises(grantor.EmbeddedInvalidRequest) as refused:
+            answer(step.attempt, RecoveryNewPassword("short"))
+        assert refused.value.step.name == "new-password"
+        assert refused.value.password_errors[0].code == "password_too_short"
+
+        issuer.says(200, {"grantor_result": "password-updated"})
+        assert answer(refused.value.attempt, RecoveryNewPassword(NEW)) == PasswordUpdated()
+
+        # Every answer goes with the newest session, and no code is repeated.
+        sessions = [form.get("auth_session") for form in issuer.forms]
+        assert sessions == [None, "s1", "s2", "s3", "s4"]
+        assert [form.get("code") for form in issuer.forms] == [None, "000000", CODE, None, None]
+
+    @pytest.mark.parametrize("answer", [RecoveryCode(CODE), RecoveryNewPassword(NEW)])
+    def test_begins_with_the_address(self, issuer, client, answer):
+        with pytest.raises(grantor.GrantorError):
+            client.start_embedded("recovery", answer, end_user_address=ADDRESS)
+        assert issuer.forms == []
+
+
 class TestARefusal:
     @pytest.mark.parametrize(
         ("status", "code", "kind"),
@@ -392,6 +442,8 @@ class TestARefusal:
             EmailCode(None),
             Credentials("ana@example.com", None),
             RecoveryPassword("", NEW),
+            RecoveryCode(" "),
+            RecoveryNewPassword(""),
             FactorCode("totp", "12\ud800"),
         ],
     )
@@ -508,6 +560,8 @@ class TestNothingIsPrinted:
             PhoneCode(CODE),
             EmailCode(CODE),
             NewPassword(PASSWORD, NEW),
+            RecoveryCode(CODE),
+            RecoveryNewPassword(NEW),
             RecoveryPassword(CODE, NEW),
             an_attempt(),
             EmbeddedStep("factor", an_attempt()),
@@ -521,7 +575,7 @@ class TestNothingIsPrinted:
         assert "v" * 43 not in shown
 
     def test_by_a_step_that_says_who_has_an_account(self):
-        step = EmbeddedStep("new-password", an_attempt(), channel="email", phone_ending="21")
+        step = EmbeddedStep("recovery-code", an_attempt(), channel="email", phone_ending="21")
         assert "email" not in repr(step) and "21" not in repr(step)
 
     @pytest.mark.parametrize("how", ["refused", "unreachable", "address", "blank", "not-text"])
